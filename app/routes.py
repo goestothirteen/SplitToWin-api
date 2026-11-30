@@ -19,7 +19,7 @@ from flask import Blueprint, current_app, jsonify, request, send_file
 from .config import Config
 from .services.archive import store as archive
 from .services.jobs import store as jobs
-from .services.receipt_parser import active_providers, parse_receipt_image
+from .services.receipt_parser import active_providers, parse_receipt_photos
 from .services.stats import access_log_report, render_html, with_archive
 
 log = logging.getLogger(__name__)
@@ -133,6 +133,9 @@ def parse_receipt(path_job_id: str = ""):
 
     The response is 202, never the receipt: the caller polls for the result.
 
+    A receipt too long for one frame arrives as several `image` parts in the
+    same request, close-ups of its sections, and is read as one bill.
+
     The id belongs in the path so that the access log, which is all /stats has
     to work with, can tie an upload to the progress checks that followed it.
     Without that the log sees an accepted upload and never learns how it went.
@@ -148,8 +151,8 @@ def parse_receipt(path_job_id: str = ""):
             429,
         )
 
-    upload = request.files.get("image")
-    if upload is None:
+    uploads = request.files.getlist("image")
+    if not uploads:
         return (
             jsonify(
                 {
@@ -159,21 +162,35 @@ def parse_receipt(path_job_id: str = ""):
             ),
             400,
         )
-
-    raw = upload.read(Config.MAX_UPLOAD_BYTES + 1)
-    if len(raw) > Config.MAX_UPLOAD_BYTES:
-        limit_mb = Config.MAX_UPLOAD_BYTES // (1024 * 1024)
+    if len(uploads) > Config.MAX_PHOTOS:
         return (
             jsonify(
                 {
-                    "error": f"That image is larger than {limit_mb} MB.",
-                    "code": "too_large",
+                    "error": f"That's more than {Config.MAX_PHOTOS} photos. "
+                    "Use fewer, each covering more of the receipt.",
+                    "code": "too_many",
                 }
             ),
-            413,
+            400,
         )
-    if not raw:
-        return jsonify({"error": "That file was empty.", "code": "empty"}), 400
+
+    photos: list[tuple[bytes, str]] = []
+    for upload in uploads:
+        raw = upload.read(Config.MAX_UPLOAD_BYTES + 1)
+        if len(raw) > Config.MAX_UPLOAD_BYTES:
+            limit_mb = Config.MAX_UPLOAD_BYTES // (1024 * 1024)
+            return (
+                jsonify(
+                    {
+                        "error": f"That image is larger than {limit_mb} MB.",
+                        "code": "too_large",
+                    }
+                ),
+                413,
+            )
+        if not raw:
+            return jsonify({"error": "That file was empty.", "code": "empty"}), 400
+        photos.append((raw, upload.mimetype or "image/jpeg"))
 
     # Phones drop the connection when backgrounded, so the client reuses its
     # job id. The same id arriving twice attaches to the parse already
@@ -183,19 +200,19 @@ def parse_receipt(path_job_id: str = ""):
         or (request.form.get("jobId") or "").strip()[:64]
         or uuid.uuid4().hex
     )
-    mime = upload.mimetype or "image/jpeg"
 
     def work(report):
         started = time.monotonic()
         # Kept before the parse, so a photo the reader then refuses is still
         # on record as having been sent. This is on the worker thread: the
         # 202 has already gone back to the phone.
-        archive.record_upload(job_id, raw)
-        parsed = parse_receipt_image(raw, mime, report)
+        archive.record_upload(job_id, [raw for raw, _ in photos])
+        parsed = parse_receipt_photos(photos, report)
         log.info(
-            "parsed receipt items=%d bytes=%d ms=%d job=%s",
+            "parsed receipt items=%d photos=%d bytes=%d ms=%d job=%s",
             len(parsed.items),
-            len(raw),
+            len(photos),
+            sum(len(raw) for raw, _ in photos),
             int((time.monotonic() - started) * 1000),
             job_id,
         )

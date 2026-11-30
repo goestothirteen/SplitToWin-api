@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 import threading
 
-from .base import PROMPT, SYSTEM_INSTRUCTION, ProviderError, log, noop_report
+from .base import SYSTEM_INSTRUCTION, ProviderError, log, noop_report, prompt_for
 
 NAME = "claude_code"
 
@@ -127,7 +127,7 @@ def _extract_json(text: str) -> dict:
 
 
 def parse(
-    image_bytes: bytes,
+    images: list[bytes],
     mime_type: str,
     timeout_s: int,
     report=noop_report,
@@ -143,13 +143,13 @@ def parse(
             transient=True,
         )
     try:
-        return _parse(image_bytes, mime_type, timeout_s, report, prompt)
+        return _parse(images, mime_type, timeout_s, report, prompt)
     finally:
         _SLOTS.release()
 
 
 def _parse(
-    image_bytes: bytes,
+    images: list[bytes],
     mime_type: str,
     timeout_s: int,
     report=noop_report,
@@ -158,16 +158,19 @@ def _parse(
     suffix = {"image/png": ".png", "image/webp": ".webp"}.get(mime_type, ".jpg")
 
     # A fresh directory per request: it is the only place the agent can reach,
-    # and it holds exactly one file.
+    # and it holds nothing but the receipt's photos.
     with tempfile.TemporaryDirectory(prefix="receipt-") as workdir:
-        name = f"receipt{suffix}"
-        with open(os.path.join(workdir, name), "wb") as fh:
-            fh.write(image_bytes)
+        names = []
+        for number, image in enumerate(images, start=1):
+            name = f"receipt{suffix}" if len(images) == 1 else f"receipt-{number}{suffix}"
+            with open(os.path.join(workdir, name), "wb") as fh:
+                fh.write(image)
+            names.append(name)
 
         prompt = (
             f"{SYSTEM_INSTRUCTION}\n\n"
-            f"Read {name} in the current directory. "
-            f"{prompt_override or PROMPT}\n"
+            f"Read {', '.join(names)} in the current directory. "
+            f"{prompt_override or prompt_for(len(images))}\n"
             "Return ONLY a JSON object with keys: is_receipt (boolean), "
             "reject_reason (string), currency (string), "
             "items (array of {name, quantity, line_total, category}), "

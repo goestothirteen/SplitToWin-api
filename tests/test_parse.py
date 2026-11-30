@@ -49,9 +49,10 @@ class FakeProvider:
         self.delay = delay
         self.calls = 0
 
-    def parse(self, image_bytes, mime_type, timeout_s, report=None,
+    def parse(self, images, mime_type, timeout_s, report=None,
               prompt=None, deliberate=False):
         self.calls += 1
+        self.seen_images = images
         self.seen_timeout = timeout_s
         self.last_prompt = prompt
         self.last_deliberate = deliberate
@@ -182,6 +183,105 @@ class UploadTest(ParseTestBase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["code"], "empty")
+
+
+class SeveralPhotosTest(ParseTestBase):
+    """A receipt too long for one frame, sent as close-ups of its sections."""
+
+    def upload_many(self, count):
+        return self.client.post(
+            "/parse-receipt",
+            data={
+                "image": [(io.BytesIO(a_photo()), f"part{n}.jpg") for n in range(count)]
+            },
+            content_type="multipart/form-data",
+        )
+
+    def test_every_photo_reaches_the_reader_in_one_call(self):
+        provider = FakeProvider("fake", GOOD)
+        self.chain = [provider]
+        final = self.settle(self.upload_many(3).get_json()["jobId"])
+
+        self.assertEqual(final["status"], "done")
+        # One call holding all three, not three calls: the model has to see
+        # the sections together to know which lines are the overlap.
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(len(provider.seen_images), 3)
+        self.assertEqual(len(final["receipt"]["items"]), 2)
+
+    def test_one_photo_is_still_one_photo(self):
+        provider = FakeProvider("fake", GOOD)
+        self.chain = [provider]
+        self.settle(self.upload().get_json()["jobId"])
+        self.assertEqual(len(provider.seen_images), 1)
+
+    def test_more_photos_than_one_receipt_needs_are_refused(self):
+        from app.config import Config
+
+        response = self.upload_many(Config.MAX_PHOTOS + 1)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["code"], "too_many")
+
+    def test_one_empty_photo_among_several_is_refused(self):
+        response = self.client.post(
+            "/parse-receipt",
+            data={
+                "image": [
+                    (io.BytesIO(a_photo()), "part0.jpg"),
+                    (io.BytesIO(b""), "part1.jpg"),
+                ]
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["code"], "empty")
+
+    def test_the_model_is_told_the_photos_are_one_receipt(self):
+        from app.services.providers.base import PROMPT, prompt_for
+
+        self.assertEqual(prompt_for(1), PROMPT)
+        several = prompt_for(3)
+        self.assertIn("3 photos", several)
+        self.assertIn("ONE long receipt", several)
+        self.assertIn("return it once", several)
+
+    def test_a_second_look_at_several_photos_is_pointed_at_the_joins(self):
+        overcounted = dict(
+            GOOD,
+            items=GOOD["items"] + [dict(GOOD["items"][1])],  # the overlap, twice
+            total=46.70,
+        )
+        provider = FakeProvider("fake", payloads=[overcounted, GOOD])
+        self.chain = [provider]
+        final = self.settle(self.upload_many(2).get_json()["jobId"])
+
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("2 overlapping close-up photos", provider.last_prompt)
+        self.assertEqual(len(provider.seen_images), 2, "the second look needs them all too")
+        self.assertEqual(len(final["receipt"]["items"]), 2)
+        self.assertIsNone(final["receipt"]["discrepancy"])
+
+    def test_a_percent_sign_in_a_dish_name_does_not_break_the_second_look(self):
+        from app.services.providers.base import reconcile_prompt
+
+        text = reconcile_prompt(
+            [{"name": "100% Beef burger", "quantity": 1, "line_total": 12}], 12, 15
+        )
+        self.assertIn("100% Beef burger", text)
+        self.assertIn("3.00", text)
+
+    def test_the_archive_keeps_the_photos_as_one_stacked_picture(self):
+        import app.routes as routes
+
+        self.chain = [FakeProvider("fake", GOOD)]
+        job_id = self.upload_many(3).get_json()["jobId"]
+        self.settle(job_id)
+
+        self.assertTrue(routes.archive.has_photo(job_id))
+        with Image.open(routes.archive.photo_path(job_id)) as kept:
+            # Three 900x1600 photos, each shrunk to fit 1000px, one above the
+            # other: far taller than any single photo is allowed to be.
+            self.assertGreater(kept.height, 2 * 1000)
 
 
 class RejectionTest(ParseTestBase):

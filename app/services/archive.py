@@ -121,8 +121,12 @@ class Archive:
 
     # -- writes, one per fact ---------------------------------------------
 
-    def record_upload(self, job_id: str, raw: bytes) -> None:
+    def record_upload(self, job_id: str, raw) -> None:
         """A photo has arrived: keep a small copy and open the row.
+
+        `raw` is the photo's bytes, or a list of them when a long receipt was
+        sent as several close-ups. Those are kept as one picture, stacked in
+        the order they were sent, so a row still has exactly one photo.
 
         Called on the worker thread, not in the request, so the 202 goes back
         to the phone before any image work happens. A repeat upload of the
@@ -130,12 +134,18 @@ class Archive:
         """
         if not valid_job_id(job_id) or not self._prepare():
             return
+        raws = [raw] if isinstance(raw, (bytes, bytearray)) else list(raw)
         kb = None
         try:
-            with Image.open(io.BytesIO(raw)) as img:
-                img = ImageOps.exif_transpose(img).convert("RGB")
-                img.thumbnail((PHOTO_EDGE, PHOTO_EDGE), Image.LANCZOS)
-                img.save(self.photo_path(job_id), format="JPEG", quality=PHOTO_QUALITY, optimize=True)
+            small = []
+            for one in raws:
+                with Image.open(io.BytesIO(one)) as img:
+                    img = ImageOps.exif_transpose(img).convert("RGB")
+                    img.thumbnail((PHOTO_EDGE, PHOTO_EDGE), Image.LANCZOS)
+                    small.append(img)
+            _stacked(small).save(
+                self.photo_path(job_id), format="JPEG", quality=PHOTO_QUALITY, optimize=True
+            )
             kb = round(os.path.getsize(self.photo_path(job_id)) / 1024)
         except Exception:
             # Not an image we can open. The parse will say so to the person;
@@ -215,6 +225,21 @@ class Archive:
                 "photo": self.has_photo(job_id) and photo_kb is not None,
             }
         return out
+
+
+def _stacked(images: list) -> "Image.Image":
+    """Several photos as one, top to bottom, on a white ground."""
+    if len(images) == 1:
+        return images[0]
+    gap = 8
+    width = max(img.width for img in images)
+    height = sum(img.height for img in images) + gap * (len(images) - 1)
+    sheet = Image.new("RGB", (width, height), "white")
+    top = 0
+    for img in images:
+        sheet.paste(img, ((width - img.width) // 2, top))
+        top += img.height + gap
+    return sheet
 
 
 def clean_names(names) -> list[str]:

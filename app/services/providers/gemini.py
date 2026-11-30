@@ -18,12 +18,12 @@ from google.genai import types
 
 from ...config import Config
 from .base import (
-    PROMPT,
     RECEIPT_SCHEMA,
     SYSTEM_INSTRUCTION,
     ProviderError,
     log,
     noop_report,
+    prompt_for,
 )
 
 NAME = "gemini"
@@ -84,14 +84,17 @@ def _lines_so_far(text: str) -> int:
 
 
 def parse(
-    image_bytes: bytes,
+    images: list[bytes],
     mime_type: str,
     timeout_s: int,
     report=noop_report,
     prompt: str = None,
     deliberate: bool = False,
 ) -> dict:
-    """`deliberate` buys thinking tokens back for the second look at a receipt
+    """`images` is the receipt: one photo, or several close-ups of a long
+    one, all sent in the same call so the model reads them as one bill.
+
+    `deliberate` buys thinking tokens back for the second look at a receipt
     that would not add up. The fast path never pays for them."""
     client = _get_client()
     deadline = time.monotonic() + timeout_s
@@ -102,8 +105,11 @@ def parse(
         stream = client.models.generate_content_stream(
             model=Config.GEMINI_MODEL,
             contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-                prompt or PROMPT,
+                *(
+                    types.Part.from_bytes(data=image, mime_type=mime_type)
+                    for image in images
+                ),
+                prompt or prompt_for(len(images)),
             ],
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,

@@ -199,8 +199,37 @@ say in `warnings` what the difference is and where you think it comes from.
 
 PROMPT = "Extract every line from this receipt."
 
+# A receipt too long to read in one frame is sent as several close-ups. They
+# overlap, because nobody lines up the edges of handheld photos, so the one
+# thing the model must not do is count the overlap twice.
+PROMPT_SECTIONS = """\
+These %d photos are close-ups of ONE long receipt, photographed in sections.
+They are usually in order from the top of the receipt to the bottom, but
+check: work out the order from what is printed.
 
-def reconcile_prompt(items, summed: float, total: float) -> str:
+Read them together as a single bill and return one receipt:
+
+- Neighbouring photos overlap, so the same printed line often shows in two of
+  them. That is one line: return it once. Line the photos up by the lines
+  they share before you list anything.
+- A dish that really is printed twice on the paper is still two lines. Tell
+  the two cases apart by the lines around it: an overlap repeats a run of
+  neighbouring lines in the same order.
+- The total, service charge and tax are normally only in the last section.
+  Read them from wherever they appear.
+- If the sections do not join up, and a stretch of the receipt seems to be
+  missing between two photos, say so in `warnings`.
+- Set `is_receipt` false only if none of the photos shows a bill.
+
+Extract every line from the whole receipt."""
+
+
+def prompt_for(photos: int) -> str:
+    """What to ask for, given how many photos the receipt arrived as."""
+    return PROMPT if photos <= 1 else PROMPT_SECTIONS % photos
+
+
+def reconcile_prompt(items, summed: float, total: float, photos: int = 1) -> str:
     """Show the model its own answer and the arithmetic that contradicts it.
 
     A bill that does not add up is nearly always a reading mistake, not a
@@ -212,16 +241,27 @@ def reconcile_prompt(items, summed: float, total: float) -> str:
         "  %s x%s = %.2f" % (i.get("name"), i.get("quantity"), float(i.get("line_total") or 0))
         for i in items
     )
+    # With several photos the joins are where the arithmetic usually breaks,
+    # so they are named first rather than left for the model to think of.
+    joins = (
+        "The receipt is in %d overlapping close-up photos. Check the joins "
+        "first: a line that shows in two neighbouring photos counted twice, "
+        "or a line near the edge of a photo left out.\n\n" % photos
+        if photos > 1
+        else ""
+    )
     return (
         "You read this receipt and returned these lines:\n\n"
         + lines
         + "\n\nThey add up to %.2f, but you read the printed total as %.2f "
         "\u2014 a difference of %.2f. One of those readings is wrong.\n\n"
-        "Look at the image again and find which. The usual causes, in order "
+        % (summed, total, abs(summed - total))
+        + joins
+        + "Look at the image again and find which. The usual causes, in order "
         "of likelihood: an indented add-on line counted as a charge when its "
         "price was already inside the dish above it; a section heading "
         "counted as an item; tax marked inclusive added on top; a line "
         "missed; a digit misread; a discount or voucher skipped; or the "
         "figure you took as the total being a subtotal.\n\n"
-        "Return the corrected receipt." % (summed, total, abs(summed - total))
+        "Return the corrected receipt."
     )

@@ -241,7 +241,7 @@ def _reader_label(index: int) -> str:
     return "the receipt reader" if index == 0 else "the backup reader"
 
 
-def _reconciled(provider, parsed, payload, image_bytes, image_mime, budget, report):
+def _reconciled(provider, parsed, payload, images, image_mime, budget, report):
     """Give a bill that doesn't add up a second look before accepting it.
 
     A mismatch is nearly always a reading mistake — an add-on counted twice,
@@ -268,11 +268,13 @@ def _reconciled(provider, parsed, payload, image_bytes, image_mime, budget, repo
     report(stage="The lines don't add up — checking the receipt again", items=0)
     try:
         second = provider.parse(
-            image_bytes,
+            images,
             image_mime,
             timeout_s=int(remaining),
             report=report,
-            prompt=reconcile_prompt(payload.get("items") or [], _summed(parsed), parsed.total),
+            prompt=reconcile_prompt(
+                payload.get("items") or [], _summed(parsed), parsed.total, len(images)
+            ),
             deliberate=True,
         )
     except NotAReceipt:
@@ -298,16 +300,27 @@ def _summed(parsed: ParsedReceipt) -> float:
 
 
 def parse_receipt_image(raw: bytes, mime_type: str, report=noop_report) -> ParsedReceipt:
+    """Read a receipt that fits in one photo."""
+    return parse_receipt_photos([(raw, mime_type)], report)
+
+
+def parse_receipt_photos(photos: list[tuple[bytes, str]], report=noop_report) -> ParsedReceipt:
     """Read the receipt, narrating progress through `report`.
+
+    `photos` is one `(bytes, mime type)` pair per photo. More than one means
+    a receipt too long for a single frame, sent as overlapping close-ups in
+    the order they were added; they go to the model together and come back
+    as one bill.
 
     `report` is called with keyword arguments the job layer understands:
     `stage` (a sentence for the person waiting), `detail`, and `items` (how
     many lines have been read so far). It must never raise.
     """
-    if mime_type not in SUPPORTED_MIME:
-        raise ReceiptParseError(
-            f"Unsupported image type: {mime_type}", status=415, code="unsupported_type"
-        )
+    for _, mime_type in photos:
+        if mime_type not in SUPPORTED_MIME:
+            raise ReceiptParseError(
+                f"Unsupported image type: {mime_type}", status=415, code="unsupported_type"
+            )
 
     chain = providers.resolve_chain(
         Config.RECEIPT_PROVIDER, Config.RECEIPT_FALLBACK_PROVIDER
@@ -319,8 +332,12 @@ def parse_receipt_image(raw: bytes, mime_type: str, report=noop_report) -> Parse
             code="not_configured",
         )
 
-    report(stage="Getting the photo ready")
-    image_bytes, image_mime = normalise_image(raw)
+    several = len(photos) > 1
+    report(stage="Getting the photos ready" if several else "Getting the photo ready")
+    # Every photo comes out of this as a JPEG, so one mime type covers them.
+    images = [normalise_image(raw)[0] for raw, _ in photos]
+    image_mime = "image/jpeg"
+    what = "the %d photos" % len(images) if several else "the receipt"
 
     last: ProviderError | None = None
 
@@ -341,7 +358,7 @@ def parse_receipt_image(raw: bytes, mime_type: str, report=noop_report) -> Parse
                 break
             report(
                 stage=(
-                    f"Reading the receipt with {label}"
+                    f"Reading {what} with {label}"
                     if attempt == 1
                     else f"Trying {label} again"
                 ),
@@ -349,7 +366,7 @@ def parse_receipt_image(raw: bytes, mime_type: str, report=noop_report) -> Parse
             )
             try:
                 payload = provider.parse(
-                    image_bytes, image_mime, timeout_s=int(remaining), report=report
+                    images, image_mime, timeout_s=int(remaining), report=report
                 )
             except NotAReceipt as exc:
                 # The model looked and said this is not a bill. Asking a second
@@ -390,7 +407,7 @@ def parse_receipt_image(raw: bytes, mime_type: str, report=noop_report) -> Parse
                     transient=True,
                 )
                 break
-            parsed = _reconciled(provider, parsed, payload, image_bytes,
+            parsed = _reconciled(provider, parsed, payload, images,
                                  image_mime, budget, report)
             if index > 0:
                 log.warning("served by fallback provider %s", provider.NAME)

@@ -63,6 +63,12 @@ class Config:
     # receipt, and refusing it early keeps someone from burning the quota.
     MAX_UPLOAD_BYTES = _int("MAX_UPLOAD_BYTES", 12 * 1024 * 1024)
 
+    # A long receipt can be sent as several close-up photos, read together
+    # as one bill. Past a handful the photos are no longer one receipt, and
+    # every one of them costs tokens. The whole request still has to fit in
+    # MAX_UPLOAD_BYTES, which is why the phone shrinks each photo first.
+    MAX_PHOTOS = _int("MAX_PHOTOS", 6)
+
     # Longest edge the image is downscaled to before upload. Receipts stay
     # legible well below phone-camera resolution, and this cuts both the
     # request size and the token count substantially.
